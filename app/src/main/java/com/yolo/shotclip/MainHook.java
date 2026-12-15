@@ -6,9 +6,11 @@ import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
@@ -185,60 +187,122 @@ public class MainHook implements IXposedHookLoadPackage {
             // an item first (both main and :hld processes can register).
             mLastAddedSec = Math.max(mLastAddedSec, loadState());
             loadSeenHashes();
+            logStoragePermission();
             try {
-                String[] proj = new String[]{
-                        MediaStore.Images.Media._ID,
-                        MediaStore.Images.Media.DATA,
-                        MediaStore.Images.Media.DATE_ADDED,
-                        MediaStore.Images.Media.SIZE,
-                        MediaStore.Images.Media.MIME_TYPE};
-                String sel = MediaStore.Images.Media.DATE_ADDED + " > ? AND ("
-                        + MediaStore.Images.Media.DATA + " LIKE ? OR "
-                        + MediaStore.Images.Media.DATA + " LIKE ?)";
-                String[] args = new String[]{
-                        String.valueOf(mLastAddedSec),
-                        "%/Screenshots/%", "%/screenshots/%"};
+                // Android 14 (API 34, Xiaomi 14 / HyperOS) fixes, v3:
+                // (a) MediaStore DATA column is deprecated since API 29 and
+                //     unusable under scoped storage on API 30+: for files
+                //     owned by other apps it is null / unreadable, and
+                //     new File(path) then throws EACCES, so sha256() returned
+                //     null and every screenshot was silently skipped.
+                //     API 29+ uses RELATIVE_PATH + DISPLAY_NAME instead
+                //     (RELATIVE_PATH exists since API 29, so Redmi Android 10
+                //     and Xiaomi 14 Android 14 share the same path; only
+                //     API <29 falls back to DATA).
+                // (b) Sort order must NOT contain "LIMIT n": Android 11+
+                //     rejects LIMIT in the sort-order string with
+                //     IllegalArgumentException, which the old code swallowed
+                //     in the generic catch — another silent no-op on the
+                //     Xiaomi 14. The 5-row cap is now enforced in the loop.
+                // (c) The file hash is read through
+                //     ContentResolver.openInputStream(contentUri), never
+                //     through a filesystem path.
+                final boolean modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+                final String[] proj;
+                final String sel;
+                final String[] args;
+                if (modern) {
+                    proj = new String[]{
+                            MediaStore.Images.Media._ID,
+                            MediaStore.Images.Media.RELATIVE_PATH,
+                            MediaStore.Images.Media.DISPLAY_NAME,
+                            MediaStore.Images.Media.DATE_ADDED,
+                            MediaStore.Images.Media.SIZE,
+                            MediaStore.Images.Media.MIME_TYPE};
+                    // Xiaomi/HyperOS saves to DCIM/Screenshots; stock
+                    // Android uses Pictures/Screenshots. "%Screenshots%"
+                    // covers both, and the DISPLAY_NAME fallback covers
+                    // ROMs that put screenshots elsewhere but keep the
+                    // "Screenshot_..." file name.
+                    sel = MediaStore.Images.Media.DATE_ADDED + " > ? AND ("
+                            + MediaStore.Images.Media.RELATIVE_PATH + " LIKE ? OR "
+                            + MediaStore.Images.Media.DISPLAY_NAME + " LIKE ?)";
+                    args = new String[]{
+                            String.valueOf(mLastAddedSec),
+                            "%Screenshots%", "%Screenshot%"};
+                } else {
+                    proj = new String[]{
+                            MediaStore.Images.Media._ID,
+                            MediaStore.Images.Media.DATA,
+                            MediaStore.Images.Media.DATE_ADDED,
+                            MediaStore.Images.Media.SIZE,
+                            MediaStore.Images.Media.MIME_TYPE};
+                    sel = MediaStore.Images.Media.DATE_ADDED + " > ? AND ("
+                            + MediaStore.Images.Media.DATA + " LIKE ? OR "
+                            + MediaStore.Images.Media.DATA + " LIKE ?)";
+                    args = new String[]{
+                            String.valueOf(mLastAddedSec),
+                            "%/Screenshots/%", "%/screenshots/%"};
+                }
                 Cursor c = mCtx.getContentResolver().query(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         proj, sel, args,
-                        MediaStore.Images.Media.DATE_ADDED + " DESC LIMIT 5");
+                        MediaStore.Images.Media.DATE_ADDED + " DESC");
                 if (c == null) {
                     log("query returned null cursor (permission?)");
                     return;
                 }
                 try {
-                    while (c.moveToNext()) {
+                    int examined = 0;
+                    while (c.moveToNext() && examined < 5) {
+                        examined++;
                         long id = c.getLong(0);
-                        String path = c.getString(1);
-                        long added = c.getLong(2);
-                        long size = c.getLong(3);
-                        String mime = c.getString(4);
+                        String loc = c.getString(1); // RELATIVE_PATH or DATA
+                        String name = modern ? c.getString(2) : null;
+                        long added = c.getLong(modern ? 3 : 2);
+                        long size = c.getLong(modern ? 4 : 3);
+                        String mime = c.getString(modern ? 5 : 4);
                         if (added > mLastAddedSec) {
                             mLastAddedSec = added;
                         }
-                        if (path == null || size <= 0 || size > MAX_IMAGE_BYTES) {
-                            log("skip id=" + id + " path=" + path + " size=" + size);
+                        if (size <= 0 || size > MAX_IMAGE_BYTES) {
+                            log("skip id=" + id + " loc=" + loc + " size=" + size);
                             continue;
                         }
                         if (mime != null && !mime.startsWith("image/")) {
                             continue;
                         }
-                        File f = new File(path);
-                        if (!f.exists()) {
+                        Uri contentUri = ContentUris.withAppendedId(
+                                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
+                        String hash;
+                        if (modern) {
+                            hash = sha256Uri(contentUri);
+                        } else {
+                            if (loc == null) {
+                                continue;
+                            }
+                            File f = new File(loc);
+                            if (!f.exists()) {
+                                continue;
+                            }
+                            hash = sha256(f);
+                        }
+                        if (hash == null) {
+                            log("skip id=" + id + " hash unreadable (openInputStream failed?)");
                             continue;
                         }
-                        String hash = sha256(f);
-                        if (hash == null || mSeenHashes.contains(hash)) {
+                        if (mSeenHashes.contains(hash)) {
                             continue;
                         }
                         mSeenHashes.add(hash);
                         saveSeenHashes();
-                        Uri contentUri = ContentUris.withAppendedId(
-                                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
-                        copyToClipboard(contentUri, path, size);
+                        copyToClipboard(contentUri,
+                                name != null ? name : loc, size);
                         saveState();
                         return; // one screenshot per trigger batch
                     }
+                    log("scan done examined=" + examined
+                            + " lastAdded=" + mLastAddedSec);
                 } finally {
                     c.close();
                 }
@@ -249,7 +313,24 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
-        private void copyToClipboard(Uri uri, String path, long size) {
+        /** Log the storage-permission state so a silent empty cursor is diagnosable. */
+        private void logStoragePermission() {
+            try {
+                String perm;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    perm = android.Manifest.permission.READ_MEDIA_IMAGES;
+                } else {
+                    perm = android.Manifest.permission.READ_EXTERNAL_STORAGE;
+                }
+                int st = mCtx.checkSelfPermission(perm);
+                log("storage perm " + perm + "="
+                        + (st == PackageManager.PERMISSION_GRANTED ? "granted" : "DENIED")
+                        + " sdk=" + Build.VERSION.SDK_INT);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private void copyToClipboard(Uri uri, String displayName, long size) {
             try {
                 ClipboardManager cm = (ClipboardManager)
                         mCtx.getSystemService(Context.CLIPBOARD_SERVICE);
@@ -265,7 +346,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     // Same UID; grant is best-effort.
                 }
                 cm.setPrimaryClip(clip);
-                log("CLIPBOARD_SET uri=" + uri + " path=" + path + " size=" + size);
+                log("CLIPBOARD_SET uri=" + uri + " name=" + displayName + " size=" + size);
             } catch (Throwable t) {
                 log("clipboard set failed: " + t);
             }
@@ -345,6 +426,47 @@ public class MainHook implements IXposedHookLoadPackage {
                 out.write(sb.toString().getBytes());
                 out.close();
             } catch (Throwable ignored) {
+            }
+        }
+
+        /** Hash bytes read through the ContentResolver — the only read path
+         *  that works for other apps' files under scoped storage (API 30+).
+         *  Returns null when the stream cannot be opened. */
+        private String sha256Uri(Uri uri) {
+            InputStream in = null;
+            try {
+                in = mCtx.getContentResolver().openInputStream(uri);
+                if (in == null) {
+                    return null;
+                }
+                return sha256(in);
+            } catch (Throwable t) {
+                return null;
+            } finally {
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        private static String sha256(InputStream in) {
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    md.update(buf, 0, n);
+                }
+                StringBuilder sb = new StringBuilder();
+                for (byte b : md.digest()) {
+                    sb.append(String.format("%02x", b));
+                }
+                return sb.toString();
+            } catch (Throwable t) {
+                return null;
             }
         }
 
