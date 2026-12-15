@@ -27,6 +27,11 @@ android {
 }
 
 dependencies {
-    // Xposed API only (provided at runtime by LSPatch/LSPosed, never bundled)
-    compileOnly 'de.robv.android.xposed:api:82'
+    // Xposed API only (provided at runtime by LSPatch/LSPosed, never bundled).
+    // NOTE: de.robv.android.xposed:api:82 was never published to Maven
+    // Central / Google maven (it lived on JCenter, now dead), so the
+    // 25 KB jar is vendored in app/libs/ (sha256 f48c635f1c7469fdec0e00ad2
+    // ea0b7a6b2f5b55065784a35b7ca3a84615e8e25, from the Aliyun mirror of
+    // the old JCenter artifact) instead of a Maven coordinate.
+    compileOnly files('libs/api-82.jar')
 }
