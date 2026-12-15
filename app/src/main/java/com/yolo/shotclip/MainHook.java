@@ -4,6 +4,7 @@ import android.app.Application;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.Context;
 import android.database.ContentObserver;
 import android.database.Cursor;
@@ -232,7 +233,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                         mSeenHashes.add(hash);
                         saveSeenHashes();
-                        Uri contentUri = Uri.withAppendedId(
+                        Uri contentUri = ContentUris.withAppendedId(
                                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
                         copyToClipboard(contentUri, path, size);
                         saveState();
