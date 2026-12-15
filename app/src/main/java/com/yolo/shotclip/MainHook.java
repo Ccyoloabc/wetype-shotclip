@@ -103,6 +103,14 @@ public class MainHook implements IXposedHookLoadPackage {
             cr.registerContentObserver(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, obs);
             log("observer registered on MediaStore Images");
+            // Catch-up scan: screenshots taken while no WeType process was
+            // alive (reboot / MIUI kill) would otherwise be missed.
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    obs.catchUpScan();
+                }
+            }).start();
         } catch (Throwable t) {
             sRegistered = false;
             log("register failed: " + t);
@@ -154,13 +162,28 @@ public class MainHook implements IXposedHookLoadPackage {
             mPending = new Runnable() {
                 @Override
                 public void run() {
-                    handleNewScreenshot();
+                    // Query + clipboard write off the UI thread.
+                    new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            handleNewScreenshot();
+                        }
+                    }).start();
                 }
             };
             mHandler.postDelayed(mPending, DEBOUNCE_MS);
         }
 
+        /** Re-scan for screenshots taken while no WeType process was alive. */
+        void catchUpScan() {
+            handleNewScreenshot();
+        }
+
         private void handleNewScreenshot() {
+            // Re-read shared state: another WeType process may have claimed
+            // an item first (both main and :hld processes can register).
+            mLastAddedSec = Math.max(mLastAddedSec, loadState());
+            loadSeenHashes();
             try {
                 String[] proj = new String[]{
                         MediaStore.Images.Media._ID,
@@ -208,6 +231,7 @@ public class MainHook implements IXposedHookLoadPackage {
                             continue;
                         }
                         mSeenHashes.add(hash);
+                        saveSeenHashes();
                         Uri contentUri = Uri.withAppendedId(
                                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
                         copyToClipboard(contentUri, path, size);
@@ -233,6 +257,12 @@ public class MainHook implements IXposedHookLoadPackage {
                     return;
                 }
                 ClipData clip = ClipData.newUri(mCtx.getContentResolver(), "screenshot", uri);
+                try {
+                    mCtx.grantUriPermission("com.tencent.wetype", uri,
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Throwable ignored) {
+                    // Same UID; grant is best-effort.
+                }
                 cm.setPrimaryClip(clip);
                 log("CLIPBOARD_SET uri=" + uri + " path=" + path + " size=" + size);
             } catch (Throwable t) {
@@ -266,6 +296,52 @@ public class MainHook implements IXposedHookLoadPackage {
             try {
                 FileOutputStream out = new FileOutputStream(stateFile());
                 out.write(String.valueOf(mLastAddedSec).getBytes());
+                out.close();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private File seenFile() {
+            return new File(mCtx.getFilesDir(), "shotclip_seen.txt");
+        }
+
+        private void loadSeenHashes() {
+            try {
+                File f = seenFile();
+                if (!f.exists()) {
+                    return;
+                }
+                InputStream in = new FileInputStream(f);
+                byte[] buf = new byte[8192];
+                int n = in.read(buf);
+                in.close();
+                if (n > 0) {
+                    String[] parts = new String(buf, 0, n).trim().split(",");
+                    for (String p : parts) {
+                        if (!p.isEmpty()) {
+                            mSeenHashes.add(p);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private void saveSeenHashes() {
+            try {
+                // Cap the file: keep the newest 50 hashes.
+                java.util.List<String> list =
+                        new java.util.ArrayList<String>(mSeenHashes);
+                int from = Math.max(0, list.size() - 50);
+                StringBuilder sb = new StringBuilder();
+                for (int i = from; i < list.size(); i++) {
+                    if (sb.length() > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(list.get(i));
+                }
+                FileOutputStream out = new FileOutputStream(seenFile());
+                out.write(sb.toString().getBytes());
                 out.close();
             } catch (Throwable ignored) {
             }

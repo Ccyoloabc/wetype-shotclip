@@ -16,6 +16,6 @@
             android:value="Auto-copy screenshots to clipboard for WeType sync (ShotClip)" />
         <meta-data
             android:name="xposedminversion"
-            android:value="82" />
+            android:value="93" />
     </application>
 </manifest>
