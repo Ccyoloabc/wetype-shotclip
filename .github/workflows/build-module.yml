@@ -2,12 +2,15 @@ name: Build ShotClip module
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
 
@@ -17,8 +20,17 @@ jobs:
           java-version: '17'
           distribution: temurin
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # NOTE: android-actions/setup-android@v3 runs `sdkmanager --licenses`
+      # interactively; in CI stdin is closed so it fails with exit 1
+      # ("7 of 8 SDK package licenses not accepted", run 49475655934).
+      # The ubuntu-latest runner already ships a preinstalled SDK with
+      # licenses accepted, so accept + install non-interactively instead.
+      - name: Set up Android SDK (non-interactive)
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          yes | sdkmanager --licenses || true
+          yes | sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          sdkmanager --list_installed | grep -E "platforms;android-34|build-tools;34"
 
       - name: Build module APK (release)
         uses: gradle/gradle-build-action@v3
