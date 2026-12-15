@@ -38,14 +38,16 @@ jobs:
           gradle-version: '8.2'
           arguments: :app:assembleRelease
 
+      # No signing config in this module, so Gradle emits
+      # app-release-unsigned.apk (not app-release.apk).
       - name: Verify module APK
         run: |
           ls -lh app/build/outputs/apk/release/
-          sha256sum app/build/outputs/apk/release/app-release.apk
+          sha256sum app/build/outputs/apk/release/app-release-unsigned.apk
 
       - name: Upload module APK
         uses: actions/upload-artifact@v4
         with:
           name: shotclip-module
-          path: app/build/outputs/apk/release/app-release.apk
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
