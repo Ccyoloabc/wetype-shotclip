@@ -165,6 +165,7 @@ public class MainHook implements IXposedHookLoadPackage {
         private final Context mCtx;
         private final Handler mHandler;
         private final ExecutorService mExecutor;
+        private final LanPusher mLanPusher = new LanPusher();
 
         // Thread-safe in-memory caches for O(1) rejection in onChange (main thread)
         // and dedup on mExecutor (single worker thread).
@@ -467,19 +468,52 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                     recordSeenInMemory(id, metaKey, dedupKey, dateSizeKey);
 
-                    // Step 7: setPrimaryClip FIRST; grantUriPermission asynchronously AFTER.
+                    // v5 dual-mode routing: LAN/Tailscale direct push first;
+                    // silent fallback to WeType clipboard bridge on failure/off-LAN.
+                    // Default always_set_phone_clipboard=false prevents 5s WeType cloud ghost-overwrite.
                     final Uri contentUri = ContentUris.withAppendedId(
                             MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
-                    final long tClipStart = SystemClock.elapsedRealtime();
-                    final boolean ok = copyToClipboard(
-                            contentUri, name != null ? name : loc, size);
-                    final long tClipDone = SystemClock.elapsedRealtime();
+                    final String safeName = name != null ? name : basenameOf(loc);
+                    final long fileAgeMs = added > 0L
+                            ? Math.max(0L, System.currentTimeMillis() - added * 1000L)
+                            : -1L;
 
-                    // Step 1: Per-stage timing log (SystemClock.elapsedRealtime()).
+                    boolean deliveredByLan = false;
+                    long lanMs = 0L;
+                    String lanReason = "disabled";
+                    if (mLanPusher != null && mLanPusher.isEnabled()) {
+                        final LanPusher.PushResult res = mLanPusher.tryPush(
+                                mCtx, contentUri, metaKey, safeName, size, mime, isCatchUp);
+                        deliveredByLan = res.ok;
+                        lanMs = res.elapsedMs;
+                        lanReason = res.reason;
+                    }
+
+                    final String route = deliveredByLan ? "lan" : "fallback_wechat";
+                    boolean clipOk = false;
+                    long clipMs = 0L;
+                    final long tClipStart = SystemClock.elapsedRealtime();
+                    if (!deliveredByLan
+                            || (mLanPusher != null && mLanPusher.alwaysSetPhoneClipboard())) {
+                        clipOk = copyToClipboard(
+                                contentUri, safeName != null ? safeName : loc, size);
+                        clipMs = SystemClock.elapsedRealtime() - tClipStart;
+                        if (clipOk) {
+                            scheduleGrantUriPermissionAsync(contentUri);
+                        }
+                    }
+                    final long tClipDone = SystemClock.elapsedRealtime();
+                    final boolean ok = deliveredByLan || clipOk;
+
+                    // Per-stage timing log (SystemClock.elapsedRealtime(), zero token/image content).
                     log("TIMING id=" + id
-                            + " name=" + (name != null ? name : loc)
+                            + " name=" + (safeName != null ? safeName : loc)
                             + " size=" + size
                             + " catchUp=" + isCatchUp
+                            + " route=" + route
+                            + " lan_ms=" + lanMs
+                            + " lan_reason=" + lanReason
+                            + " file_age_ms=" + fileAgeMs
                             + " t_onChange=" + tOnChange
                             + " t_debounce=" + tDebounce
                             + " t_qStart=" + tQueryStart
@@ -491,12 +525,11 @@ public class MainHook implements IXposedHookLoadPackage {
                             + " query_ms=" + (tQueryEnd - tQueryStart)
                             + " hash_ms=" + (tHashEnd - tHashStart)
                             + " hash_mode=" + hashMode
-                            + " clip_ms=" + (tClipDone - tClipStart)
+                            + " clip_ms=" + clipMs
                             + " total_ms=" + (tClipDone - tOnChange)
                             + " ok=" + ok);
 
                     if (ok) {
-                        scheduleGrantUriPermissionAsync(contentUri);
                         schedulePersistStateAsync();
                     }
                 } finally {
@@ -734,6 +767,7 @@ public class MainHook implements IXposedHookLoadPackage {
             mStateLoaded = true;
             mLastAddedSec = loadStateOnce();
             loadSeenKeysOnce();
+            mLanPusher.loadConfigOnce(mCtx);
         }
 
         private File stateFile() {
@@ -855,6 +889,8 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             }
+
+            mLanPusher.persistConfigIfDirty(mCtx);
         }
 
         /** Partial SHA-256 of the first 64 KiB via ContentResolver (API 29+ collision fallback). */
