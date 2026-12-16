@@ -481,6 +481,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     boolean deliveredByLan = false;
                     long lanMs = 0L;
                     String lanReason = "disabled";
+                    if (mLanPusher != null) {
+                        mLanPusher.tryReloadIfMissing(mCtx);
+                    }
                     if (mLanPusher != null && mLanPusher.isEnabled()) {
                         final LanPusher.PushResult res = mLanPusher.tryPush(
                                 mCtx, contentUri, metaKey, safeName, size, mime, isCatchUp);

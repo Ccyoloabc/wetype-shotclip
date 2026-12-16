@@ -8,6 +8,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.SystemClock;
+import android.system.Os;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -59,11 +60,16 @@ final class LanPusher {
     static final long LAN_COOLDOWN_MS = 30_000L;
     static final int STREAM_BUF_BYTES = 64 * 1024;
     static final String PROTOCOL_VERSION = "1";
+    static final long MAX_CONFIG_BYTES = 16 * 1024L;
+    static final int MIN_TOKEN_LEN = 32;
+    static final int MAX_TOKEN_LEN = 256;
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
-    // Config loaded once at process start; owned by ShotClip-Worker thread.
+    // Config loaded once at process start (or imported on screenshot event if missing);
+    // owned exclusively by ShotClip-Worker thread.
     private boolean mConfigLoaded = false;
+    private boolean mInternalConfigLoaded = false;
     private boolean mEnabled = false;
     private String mLanIp = "";
     private String mLanSubnet = "";
@@ -139,21 +145,163 @@ final class LanPusher {
         }
     }
 
-    /** Load shotclip_lan.conf once at startup (zero disk I/O on screenshot hot path). */
+    private static final class ParsedConfig {
+        boolean enabled = false;
+        boolean hasInvalidBool = false;
+        boolean hasInvalidPort = false;
+        String lanIp = "";
+        String lanSubnet = "";
+        String tailscaleIp = "";
+        int port = DEFAULT_PORT;
+        String token = "";
+        // Fixed default false per user decision: avoid 5s WeType cloud ghost-overwrite on G15.
+        boolean alwaysSetPhoneClipboard = false;
+    }
+
+    /**
+     * Load shotclip_lan.conf once at startup (zero disk I/O on screenshot hot path once loaded).
+     * Non-root / non-debuggable config import: checks app-specific external storage
+     * (getExternalFilesDir(null) -> getExternalCacheDir()), validates strictly, atomically
+     * writes to getFilesDir()/shotclip_lan.conf (0600), and removes the staging file.
+     * Invalid external files are rejected and never overwrite an existing valid internal config.
+     */
     void loadConfigOnce(Context ctx) {
         if (mConfigLoaded) {
             return;
         }
         mConfigLoaded = true;
-        File f = new File(ctx.getFilesDir(), CONFIG_FILE_NAME);
-        if (!f.exists() || !f.isFile()) {
+        if (ctx == null) {
             return;
         }
+        File internalFile = new File(ctx.getFilesDir(), CONFIG_FILE_NAME);
+        tryImportFromExternal(ctx);
+        loadInternalConfig(internalFile);
+    }
+
+    /**
+     * Event-driven fallback called ONLY on confirmed screenshot events when config is still
+     * missing at startup. Zero timers, zero polling; O(1) no-op once internal config is loaded.
+     */
+    void tryReloadIfMissing(Context ctx) {
+        if (mInternalConfigLoaded || ctx == null) {
+            return;
+        }
+        File internalFile = new File(ctx.getFilesDir(), CONFIG_FILE_NAME);
+        if (!internalFile.exists() || !internalFile.isFile()) {
+            tryImportFromExternal(ctx);
+        }
+        if (internalFile.exists() && internalFile.isFile()) {
+            loadInternalConfig(internalFile);
+        }
+    }
+
+    /**
+     * Import shotclip_lan.conf from app-specific external storage (zero extra Android permissions
+     * on both Android 10 API 29 and Android 14 API 34 under Scoped Storage / FUSE):
+     *   1. ctx.getExternalFilesDir(null)/shotclip_lan.conf
+     *      (/storage/emulated/0/Android/data/com.tencent.wetype/files/shotclip_lan.conf)
+     *   2. ctx.getExternalCacheDir()/shotclip_lan.conf
+     *      (/storage/emulated/0/Android/data/com.tencent.wetype/cache/shotclip_lan.conf)
+     */
+    private boolean tryImportFromExternal(Context ctx) {
+        File extFiles = null;
+        File extCache = null;
+        try {
+            extFiles = ctx.getExternalFilesDir(null);
+        } catch (Throwable ignored) {
+        }
+        try {
+            extCache = ctx.getExternalCacheDir();
+        } catch (Throwable ignored) {
+        }
+        File[] dirs = new File[]{extFiles, extCache};
+        String[] tags = new String[]{"ext_files", "ext_cache"};
+
+        for (int i = 0; i < dirs.length; i++) {
+            File dir = dirs[i];
+            if (dir == null) {
+                continue;
+            }
+            File ext = new File(dir, CONFIG_FILE_NAME);
+            if (!ext.exists() || !ext.isFile()) {
+                continue;
+            }
+            ParsedConfig parsed = parseConfigFile(ext);
+            String err = validateConfig(parsed);
+            if (err != null) {
+                MainHook.log("LAN config import rejected source=" + tags[i] + " reason=" + err);
+                continue;
+            }
+            if (writeConfigAtomic0600(ctx, parsed)) {
+                boolean cleaned = false;
+                try {
+                    cleaned = ext.delete();
+                } catch (Throwable ignored) {
+                }
+                MainHook.log("LAN config imported source=" + tags[i]
+                        + " enabled=" + parsed.enabled
+                        + " hasLan=" + (!parsed.lanIp.isEmpty())
+                        + " hasTs=" + (!parsed.tailscaleIp.isEmpty())
+                        + " port=" + parsed.port
+                        + " alwaysClip=" + parsed.alwaysSetPhoneClipboard
+                        + " cleaned=" + cleaned);
+                return true;
+            } else {
+                MainHook.log("LAN config import write_failed source=" + tags[i]);
+            }
+        }
+        return false;
+    }
+
+    private void loadInternalConfig(File internalFile) {
+        if (internalFile == null || !internalFile.exists() || !internalFile.isFile()) {
+            mInternalConfigLoaded = false;
+            return;
+        }
+        ParsedConfig parsed = parseConfigFile(internalFile);
+        String err = validateConfig(parsed);
+        if (err != null) {
+            MainHook.log("LAN config load rejected reason=" + err);
+            mEnabled = false;
+            mInternalConfigLoaded = false;
+            return;
+        }
+        mEnabled = parsed.enabled;
+        mLanIp = parsed.lanIp;
+        mLanSubnet = parsed.lanSubnet;
+        mTailscaleIp = parsed.tailscaleIp;
+        mPort = parsed.port;
+        mToken = parsed.token;
+        mAlwaysSetPhoneClipboard = parsed.alwaysSetPhoneClipboard;
+        mInternalConfigLoaded = true;
+        MainHook.log("LAN config loaded enabled=" + mEnabled
+                + " hasLan=" + (!mLanIp.isEmpty())
+                + " hasTs=" + (!mTailscaleIp.isEmpty())
+                + " port=" + mPort
+                + " alwaysClip=" + mAlwaysSetPhoneClipboard);
+    }
+
+    private static ParsedConfig parseConfigFile(File f) {
+        if (f == null || !f.exists() || !f.isFile()) {
+            return null;
+        }
+        long len = f.length();
+        if (len <= 0L || len > MAX_CONFIG_BYTES) {
+            return null;
+        }
+        ParsedConfig cfg = new ParsedConfig();
         BufferedReader br = null;
         try {
             br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8));
             String line;
+            boolean firstLine = true;
             while ((line = br.readLine()) != null) {
+                if (firstLine) {
+                    firstLine = false;
+                    if (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
+                        line = line.substring(1);
+                    }
+                }
                 line = line.trim();
                 if (line.isEmpty() || line.startsWith("#")) {
                     continue;
@@ -165,34 +313,185 @@ final class LanPusher {
                 String k = line.substring(0, eq).trim().toLowerCase(Locale.US);
                 String v = line.substring(eq + 1).trim();
                 if ("enabled".equals(k)) {
-                    mEnabled = "true".equalsIgnoreCase(v) || "1".equals(v);
+                    if ("true".equalsIgnoreCase(v) || "1".equals(v)) {
+                        cfg.enabled = true;
+                    } else if ("false".equalsIgnoreCase(v) || "0".equals(v)) {
+                        cfg.enabled = false;
+                    } else {
+                        cfg.hasInvalidBool = true;
+                    }
                 } else if ("lan_ip".equals(k)) {
-                    mLanIp = v;
+                    cfg.lanIp = v;
                 } else if ("lan_subnet".equals(k)) {
-                    mLanSubnet = normalizeSubnet24(v);
+                    cfg.lanSubnet = normalizeSubnet24(v);
                 } else if ("tailscale_ip".equals(k)) {
-                    mTailscaleIp = v;
+                    cfg.tailscaleIp = v;
                 } else if ("port".equals(k)) {
-                    mPort = parsePort(v, DEFAULT_PORT);
+                    int p = parsePort(v, -1);
+                    if (p < 0) {
+                        cfg.hasInvalidPort = true;
+                    } else {
+                        cfg.port = p;
+                    }
                 } else if ("token".equals(k)) {
-                    mToken = v;
+                    cfg.token = v;
                 } else if ("always_set_phone_clipboard".equals(k)) {
-                    mAlwaysSetPhoneClipboard = "true".equalsIgnoreCase(v) || "1".equals(v);
+                    if ("true".equalsIgnoreCase(v) || "1".equals(v)) {
+                        cfg.alwaysSetPhoneClipboard = true;
+                    } else if ("false".equalsIgnoreCase(v) || "0".equals(v)) {
+                        cfg.alwaysSetPhoneClipboard = false;
+                    } else {
+                        cfg.hasInvalidBool = true;
+                    }
                 }
             }
-            if (mLanSubnet.isEmpty() && !mLanIp.isEmpty()) {
-                mLanSubnet = subnet24Of(mLanIp);
+            if (cfg.lanSubnet.isEmpty() && !cfg.lanIp.isEmpty()) {
+                cfg.lanSubnet = subnet24Of(cfg.lanIp);
             }
-            MainHook.log("LAN config loaded enabled=" + mEnabled
-                    + " hasLan=" + (!mLanIp.isEmpty())
-                    + " hasTs=" + (!mTailscaleIp.isEmpty())
-                    + " port=" + mPort
-                    + " alwaysClip=" + mAlwaysSetPhoneClipboard);
-        } catch (Throwable t) {
-            MainHook.log("LAN config load failed: " + t.getClass().getSimpleName());
-            mEnabled = false;
+            return cfg;
+        } catch (Throwable ignored) {
+            return null;
         } finally {
             closeQuietly(br);
+        }
+    }
+
+    private static String validateConfig(ParsedConfig cfg) {
+        if (cfg == null) {
+            return "unreadable_or_size";
+        }
+        if (cfg.hasInvalidBool) {
+            return "bad_bool";
+        }
+        if (cfg.hasInvalidPort || cfg.port < 1 || cfg.port > 65535) {
+            return "bad_port";
+        }
+        if (!isValidToken(cfg.token)) {
+            return "bad_token";
+        }
+        if (cfg.lanIp.isEmpty() && cfg.tailscaleIp.isEmpty()) {
+            return "no_endpoint";
+        }
+        if (!cfg.lanIp.isEmpty() && !isPrivateIpv4String(cfg.lanIp)) {
+            return "bad_lan_ip";
+        }
+        if (!cfg.tailscaleIp.isEmpty() && !isPrivateIpv4String(cfg.tailscaleIp)) {
+            return "bad_ts_ip";
+        }
+        if (!cfg.lanSubnet.isEmpty() && !isValidSubnet24(cfg.lanSubnet)) {
+            return "bad_lan_subnet";
+        }
+        return null;
+    }
+
+    private static boolean isValidToken(String token) {
+        if (token == null) {
+            return false;
+        }
+        int len = token.length();
+        if (len < MIN_TOKEN_LEN || len > MAX_TOKEN_LEN) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            char c = token.charAt(i);
+            boolean ok = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || c == '_' || c == '-' || c == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidSubnet24(String subnet) {
+        if (subnet == null) {
+            return false;
+        }
+        String[] p = subnet.split("\\.");
+        if (p.length != 3) {
+            return false;
+        }
+        try {
+            int a = Integer.parseInt(p[0]);
+            int b = Integer.parseInt(p[1]);
+            int c = Integer.parseInt(p[2]);
+            return a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean writeConfigAtomic0600(Context ctx, ParsedConfig cfg) {
+        if (ctx == null || cfg == null) {
+            return false;
+        }
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("enabled=").append(cfg.enabled).append('\n');
+        sb.append("lan_ip=").append(cfg.lanIp).append('\n');
+        sb.append("lan_subnet=").append(cfg.lanSubnet).append('\n');
+        sb.append("tailscale_ip=").append(cfg.tailscaleIp).append('\n');
+        sb.append("port=").append(cfg.port).append('\n');
+        sb.append("token=").append(cfg.token).append('\n');
+        sb.append("always_set_phone_clipboard=").append(cfg.alwaysSetPhoneClipboard).append('\n');
+        byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+
+        File filesDir = ctx.getFilesDir();
+        File target = new File(filesDir, CONFIG_FILE_NAME);
+        File tmp = new File(filesDir, CONFIG_FILE_NAME + ".tmp");
+        FileOutputStream out = null;
+        try {
+            out = new FileOutputStream(tmp);
+            out.write(data);
+            out.flush();
+            try {
+                out.getFD().sync();
+            } catch (Throwable ignored) {
+            }
+            closeQuietly(out);
+            out = null;
+            setOwnerOnly0600(tmp);
+            if (!tmp.renameTo(target)) {
+                out = new FileOutputStream(target);
+                out.write(data);
+                out.flush();
+                closeQuietly(out);
+                out = null;
+                try {
+                    tmp.delete();
+                } catch (Throwable ignored) {
+                }
+            }
+            setOwnerOnly0600(target);
+            return true;
+        } catch (Throwable ignored) {
+            try {
+                tmp.delete();
+            } catch (Throwable ignored2) {
+            }
+            return false;
+        } finally {
+            closeQuietly(out);
+        }
+    }
+
+    private static void setOwnerOnly0600(File f) {
+        if (f == null) {
+            return;
+        }
+        try {
+            Os.chmod(f.getAbsolutePath(), 0600);
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            f.setReadable(false, false);
+            f.setWritable(false, false);
+            f.setExecutable(false, false);
+            f.setReadable(true, true);
+            f.setWritable(true, true);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -211,23 +510,16 @@ final class LanPusher {
         if (!mConfigDirty) {
             return;
         }
-        FileOutputStream out = null;
-        try {
-            StringBuilder sb = new StringBuilder(256);
-            sb.append("enabled=").append(mEnabled).append('\n');
-            sb.append("lan_ip=").append(mLanIp).append('\n');
-            sb.append("lan_subnet=").append(mLanSubnet).append('\n');
-            sb.append("tailscale_ip=").append(mTailscaleIp).append('\n');
-            sb.append("port=").append(mPort).append('\n');
-            sb.append("token=").append(mToken).append('\n');
-            sb.append("always_set_phone_clipboard=").append(mAlwaysSetPhoneClipboard).append('\n');
-            File f = new File(ctx.getFilesDir(), CONFIG_FILE_NAME);
-            out = new FileOutputStream(f);
-            out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        ParsedConfig cfg = new ParsedConfig();
+        cfg.enabled = mEnabled;
+        cfg.lanIp = mLanIp;
+        cfg.lanSubnet = mLanSubnet;
+        cfg.tailscaleIp = mTailscaleIp;
+        cfg.port = mPort;
+        cfg.token = mToken;
+        cfg.alwaysSetPhoneClipboard = mAlwaysSetPhoneClipboard;
+        if (writeConfigAtomic0600(ctx, cfg)) {
             mConfigDirty = false;
-        } catch (Throwable ignored) {
-        } finally {
-            closeQuietly(out);
         }
     }
 
