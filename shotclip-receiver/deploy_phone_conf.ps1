@@ -137,7 +137,9 @@ try {
     # restore wetype as default right away so the next keyboard open still uses it.
     # Wrapped in try/catch: under $ErrorActionPreference="Stop" adb stderr becomes a
     # terminating NativeCommandError, same trap as the su/run-as fallbacks above.
-    $imeId = "com.tencent.wetype/com.tencent.wetype.plugin.hld.WxHldService"
+    # mId is the short form from `adb shell ime list` (leading dot): the fully expanded
+    # class name is rejected as "Unknown input method ... cannot be selected for user #0".
+    $imeId = "com.tencent.wetype/.plugin.hld.WxHldService"
     try { & adb @adbArgs shell "ime enable $imeId" 2>$null | Out-Null } catch { }
     try { & adb @adbArgs shell "ime set $imeId" 2>$null | Out-Null } catch { }
     $defaultIme = ((& adb @adbArgs shell "settings get secure default_input_method" 2>$null) -join "").Trim()
