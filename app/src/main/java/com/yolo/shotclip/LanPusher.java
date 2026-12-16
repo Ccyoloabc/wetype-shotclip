@@ -81,7 +81,9 @@ final class LanPusher {
     private boolean mConfigDirty = false;
 
     // Zero-timer passive cooldown state (ShotClip-Worker thread only).
+    // LAN and Tailscale cooldowns are strictly isolated so a Tailscale timeout never poisons LAN.
     private long mLanFailUntilElapsedMs = 0L;
+    private long mTsFailUntilElapsedMs = 0L;
     private String mLastLocalSubnet = "";
 
     static final class PushResult {
@@ -106,15 +108,17 @@ final class LanPusher {
 
     private static final class NetInfo {
         final boolean hasWifi;
+        final boolean hasValidatedMatchingWifi;
         final boolean hasVpn;
         final boolean hasCellular;
         final String localIpv4;
         final String localSubnet24;
         final String broadcastIpv4;
 
-        NetInfo(boolean hasWifi, boolean hasVpn, boolean hasCellular,
+        NetInfo(boolean hasWifi, boolean hasValidatedMatchingWifi, boolean hasVpn, boolean hasCellular,
                 String localIpv4, String localSubnet24, String broadcastIpv4) {
             this.hasWifi = hasWifi;
+            this.hasValidatedMatchingWifi = hasValidatedMatchingWifi;
             this.hasVpn = hasVpn;
             this.hasCellular = hasCellular;
             this.localIpv4 = localIpv4;
@@ -548,7 +552,7 @@ final class LanPusher {
             return PushResult.fail(0L, "no_network");
         }
 
-        final boolean sameLan = net.hasWifi
+        final boolean sameLan = net.hasValidatedMatchingWifi
                 && !mLanIp.isEmpty()
                 && !mLanSubnet.isEmpty()
                 && mLanSubnet.equals(net.localSubnet24);
@@ -573,6 +577,7 @@ final class LanPusher {
         if (!netKey.equals(mLastLocalSubnet)) {
             mLastLocalSubnet = netKey;
             mLanFailUntilElapsedMs = 0L;
+            mTsFailUntilElapsedMs = 0L;
         }
 
         if (!sameLan && !canTailscale) {
@@ -585,15 +590,16 @@ final class LanPusher {
             return PushResult.fail(0L, "skip_non_lan");
         }
 
-        if (tStart < mLanFailUntilElapsedMs) {
-            return PushResult.fail(0L, "cooldown");
-        }
-
         final String safeMime = (mime != null && mime.startsWith("image/"))
                 ? mime
                 : inferMimeFromName(displayName);
 
+        // Always prioritize direct LAN push whenever a validated matching WiFi network exists,
+        // regardless of whether a VPN (e.g. Clash Meta TUN) is currently the active network.
         if (sameLan) {
+            if (tStart < mLanFailUntilElapsedMs) {
+                return PushResult.fail(0L, "cooldown");
+            }
             HttpOutcome primary = httpPushOnce(
                     ctx, mLanIp, mPort, LAN_CONNECT_TIMEOUT_MS, LAN_IO_TIMEOUT_MS,
                     contentUri, shotId, displayName, size, safeMime);
@@ -631,21 +637,29 @@ final class LanPusher {
         }
 
         // Scenario 7: Remote / other WiFi / cellular + active VPN (Tailscale).
+        // Uses isolated Tailscale cooldown so Tailscale failures can never poison direct LAN push.
+        if (tStart < mTsFailUntilElapsedMs) {
+            return PushResult.fail(0L, "cooldown");
+        }
         HttpOutcome tsOutcome = httpPushOnce(
                 ctx, mTailscaleIp, mPort, TAILSCALE_CONNECT_TIMEOUT_MS, TAILSCALE_IO_TIMEOUT_MS,
                 contentUri, shotId, displayName, size, safeMime);
         if (tsOutcome.ok) {
-            mLanFailUntilElapsedMs = 0L;
+            mTsFailUntilElapsedMs = 0L;
             return PushResult.success(SystemClock.elapsedRealtime() - tStart, "tailscale_ok");
         }
-        mLanFailUntilElapsedMs = SystemClock.elapsedRealtime() + LAN_COOLDOWN_MS;
+        mTsFailUntilElapsedMs = SystemClock.elapsedRealtime() + LAN_COOLDOWN_MS;
         return PushResult.fail(SystemClock.elapsedRealtime() - tStart, "ts_" + tsOutcome.reason);
     }
 
     /**
      * Inspect local network transports and WiFi IPv4 /24 prefix via ConnectivityManager only.
-     * Zero location permission required (never touches WifiManager).
+     * Enumerates cm.getAllNetworks() synchronously (one-shot, zero polling/timers/listeners,
+     * zero location permission, never touches WifiManager) to find any VALIDATED WiFi network
+     * matching configured lan_subnet even when a VPN (e.g. Clash Meta TUN 172.19.0.1/30) is
+     * the active default network. Never extracts localSubnet24 from VPN interfaces.
      */
+    @SuppressWarnings("deprecation")
     private NetInfo inspectNetwork(Context ctx) {
         try {
             ConnectivityManager cm = (ConnectivityManager)
@@ -654,50 +668,88 @@ final class LanPusher {
                 return null;
             }
             boolean hasWifi = false;
+            boolean hasValidatedMatchingWifi = false;
             boolean hasVpn = false;
             boolean hasCellular = false;
-            String localIpv4 = null;
-            String localSubnet24 = null;
-            String broadcastIpv4 = null;
+            String matchedIpv4 = null;
+            String matchedSubnet24 = null;
+            String matchedBroadcast = null;
+            String fallbackWifiIpv4 = null;
+            String fallbackWifiSubnet24 = null;
+            String fallbackWifiBroadcast = null;
+            boolean fallbackWifiValidated = false;
 
-            Network active = cm.getActiveNetwork();
-            if (active != null) {
-                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                if (caps != null) {
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                        hasWifi = true;
+            Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (Network n : all) {
+                    if (n == null) {
+                        continue;
                     }
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                    if (c == null) {
+                        continue;
+                    }
+                    if (c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
                         hasVpn = true;
                     }
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
                         hasCellular = true;
                     }
-                }
-                String[] addrInfo = extractPrivateIpv4(cm.getLinkProperties(active));
-                if (addrInfo != null) {
-                    localIpv4 = addrInfo[0];
-                    localSubnet24 = addrInfo[1];
-                    broadcastIpv4 = addrInfo[2];
+                    if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        hasWifi = true;
+                        boolean validated = c.hasCapability(
+                                NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                        String[] addrInfo = extractPrivateIpv4(cm.getLinkProperties(n));
+                        if (addrInfo != null) {
+                            if (validated
+                                    && !mLanSubnet.isEmpty()
+                                    && mLanSubnet.equals(addrInfo[1])) {
+                                hasValidatedMatchingWifi = true;
+                                matchedIpv4 = addrInfo[0];
+                                matchedSubnet24 = addrInfo[1];
+                                matchedBroadcast = addrInfo[2];
+                            } else if (fallbackWifiSubnet24 == null
+                                    || (validated && !fallbackWifiValidated)) {
+                                fallbackWifiIpv4 = addrInfo[0];
+                                fallbackWifiSubnet24 = addrInfo[1];
+                                fallbackWifiBroadcast = addrInfo[2];
+                                fallbackWifiValidated = validated;
+                            }
+                        }
+                    }
                 }
             }
 
-            // When VPN is active, Android's activeNetwork may only expose the tunnel interface.
-            // Check underlying WiFi network synchronously (one-shot, no listener/polling)
-            // so home WiFi + VPN still prefers physical LAN.
-            if (hasVpn && localSubnet24 == null) {
-                Network[] all = cm.getAllNetworks();
-                if (all != null) {
-                    for (Network n : all) {
-                        NetworkCapabilities c = cm.getNetworkCapabilities(n);
-                        if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            // Fallback to getActiveNetwork() only if getAllNetworks() yielded no transports.
+            if (!hasWifi && !hasVpn && !hasCellular) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps != null) {
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            hasVpn = true;
+                        }
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                            hasCellular = true;
+                        }
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                             hasWifi = true;
-                            String[] addrInfo = extractPrivateIpv4(cm.getLinkProperties(n));
+                            boolean validated = caps.hasCapability(
+                                    NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                            String[] addrInfo = extractPrivateIpv4(cm.getLinkProperties(active));
                             if (addrInfo != null) {
-                                localIpv4 = addrInfo[0];
-                                localSubnet24 = addrInfo[1];
-                                broadcastIpv4 = addrInfo[2];
-                                break;
+                                if (validated
+                                        && !mLanSubnet.isEmpty()
+                                        && mLanSubnet.equals(addrInfo[1])) {
+                                    hasValidatedMatchingWifi = true;
+                                    matchedIpv4 = addrInfo[0];
+                                    matchedSubnet24 = addrInfo[1];
+                                    matchedBroadcast = addrInfo[2];
+                                } else {
+                                    fallbackWifiIpv4 = addrInfo[0];
+                                    fallbackWifiSubnet24 = addrInfo[1];
+                                    fallbackWifiBroadcast = addrInfo[2];
+                                }
                             }
                         }
                     }
@@ -707,7 +759,17 @@ final class LanPusher {
             if (!hasWifi && !hasVpn && !hasCellular) {
                 return null;
             }
-            return new NetInfo(hasWifi, hasVpn, hasCellular, localIpv4, localSubnet24, broadcastIpv4);
+            final String localIpv4 = hasValidatedMatchingWifi ? matchedIpv4 : fallbackWifiIpv4;
+            final String localSubnet24 = hasValidatedMatchingWifi ? matchedSubnet24 : fallbackWifiSubnet24;
+            final String broadcastIpv4 = hasValidatedMatchingWifi ? matchedBroadcast : fallbackWifiBroadcast;
+            return new NetInfo(
+                    hasWifi,
+                    hasValidatedMatchingWifi,
+                    hasVpn,
+                    hasCellular,
+                    localIpv4,
+                    localSubnet24,
+                    broadcastIpv4);
         } catch (Throwable ignored) {
             return null;
         }
