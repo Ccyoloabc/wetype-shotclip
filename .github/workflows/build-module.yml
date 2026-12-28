@@ -36,7 +36,7 @@ jobs:
         uses: gradle/gradle-build-action@v3
         with:
           gradle-version: '8.2'
-          arguments: :app:assembleRelease
+          arguments: :app:testDebugUnitTest :app:assembleRelease
 
       # No signing config in this module, so Gradle emits
       # app-release-unsigned.apk (not app-release.apk).
