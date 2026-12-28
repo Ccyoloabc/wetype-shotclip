@@ -531,19 +531,24 @@ final class LanPusher {
      * Attempt to push screenshot directly to G15 over physical LAN or Tailscale VPN.
      * Runs synchronously on ShotClip-Worker with strict short timeouts.
      */
-    PushResult tryPush(
-            Context ctx,
-            Uri contentUri,
-            String shotId,
-            String displayName,
-            long size,
-            String mime,
-            boolean isCatchUp) {
+    private interface InputOpener { InputStream open() throws IOException; }
+
+    PushResult tryPushFile(Context ctx, final File file, String shotId, String displayName, long size, String mime) {
+        if (file == null || !file.isFile() || !file.canRead() || size <= 0L) return PushResult.fail(0L, "invalid_file");
+        return tryPushWithOpener(ctx, new InputOpener() { @Override public InputStream open() throws IOException { return new FileInputStream(file); } }, shotId, displayName, size, mime);
+    }
+
+    PushResult tryPush(final Context ctx, final Uri contentUri, String shotId, String displayName, long size, String mime, boolean isCatchUp) {
+        if (ctx == null || contentUri == null) return PushResult.fail(0L, "invalid_args");
+        return tryPushWithOpener(ctx, new InputOpener() { @Override public InputStream open() throws IOException { return ctx.getContentResolver().openInputStream(contentUri); } }, shotId, displayName, size, mime);
+    }
+
+    private PushResult tryPushWithOpener(Context ctx, InputOpener opener, String shotId, String displayName, long size, String mime) {
         final long tStart = SystemClock.elapsedRealtime();
         if (!isEnabled()) {
             return PushResult.fail(0L, "disabled");
         }
-        if (contentUri == null || shotId == null || displayName == null || size <= 0L) {
+        if (opener == null || shotId == null || displayName == null || size <= 0L) {
             return PushResult.fail(0L, "invalid_args");
         }
 
@@ -602,7 +607,7 @@ final class LanPusher {
             }
             HttpOutcome primary = httpPushOnce(
                     ctx, mLanIp, mPort, LAN_CONNECT_TIMEOUT_MS, LAN_IO_TIMEOUT_MS,
-                    contentUri, shotId, displayName, size, safeMime);
+                    opener, shotId, displayName, size, safeMime);
             if (primary.ok) {
                 mLanFailUntilElapsedMs = 0L;
                 return PushResult.success(SystemClock.elapsedRealtime() - tStart, "lan_ok");
@@ -620,7 +625,7 @@ final class LanPusher {
                     mConfigDirty = true;
                     HttpOutcome retry = httpPushOnce(
                             ctx, mLanIp, mPort, LAN_CONNECT_TIMEOUT_MS, LAN_IO_TIMEOUT_MS,
-                            contentUri, shotId, displayName, size, safeMime);
+                            opener, shotId, displayName, size, safeMime);
                     if (retry.ok) {
                         mLanFailUntilElapsedMs = 0L;
                         return PushResult.success(
@@ -643,7 +648,7 @@ final class LanPusher {
         }
         HttpOutcome tsOutcome = httpPushOnce(
                 ctx, mTailscaleIp, mPort, TAILSCALE_CONNECT_TIMEOUT_MS, TAILSCALE_IO_TIMEOUT_MS,
-                contentUri, shotId, displayName, size, safeMime);
+                opener, shotId, displayName, size, safeMime);
         if (tsOutcome.ok) {
             mTsFailUntilElapsedMs = 0L;
             return PushResult.success(SystemClock.elapsedRealtime() - tStart, "tailscale_ok");
@@ -785,7 +790,7 @@ final class LanPusher {
             int port,
             int connectTimeoutMs,
             int ioTimeoutMs,
-            Uri contentUri,
+            InputOpener opener,
             String shotId,
             String displayName,
             long size,
@@ -794,7 +799,7 @@ final class LanPusher {
         InputStream imgIn = null;
         boolean connected = false;
         try {
-            imgIn = ctx.getContentResolver().openInputStream(contentUri);
+            imgIn = opener.open();
             if (imgIn == null) {
                 return new HttpOutcome(false, false, "open_stream_null");
             }
