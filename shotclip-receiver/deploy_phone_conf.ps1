@@ -148,6 +148,14 @@ try {
     } else {
         Write-Host "[WARN] Default IME is '$defaultIme', not wetype - restore manually: adb shell ime enable $imeId; adb shell ime set $imeId"
     }
+
+    # Read-only battery whitelist check (non-root guidance if system throttles :hld in background)
+    $wlOut = ((& adb @adbArgs shell "dumpsys deviceidle whitelist" 2>$null) -join "`n")
+    if ($wlOut -match "com\.tencent\.wetype") {
+        Write-Host "[OK] com.tencent.wetype is in deviceidle whitelist."
+    } else {
+        Write-Host "[WARN] com.tencent.wetype is NOT in deviceidle whitelist - please set Battery Saver policy manually to 'No restrictions' if background screenshots lag."
+    }
 } finally {
     if (Test-Path $localTmp) { Remove-Item $localTmp -Force -ErrorAction SilentlyContinue }
     try { & adb @adbArgs shell "rm -f $remoteTmp" 2>$null | Out-Null } catch { }
