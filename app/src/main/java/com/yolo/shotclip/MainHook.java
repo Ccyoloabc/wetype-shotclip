@@ -86,12 +86,15 @@ public class MainHook implements IXposedHookLoadPackage {
             Pattern.compile("(?i)(^|/)Screenshots/.*Screenshot_.*\\.(jpe?g|png|webp)$");
 
     private static volatile boolean sRegistered = false;
+    private static volatile PerfConfig sPerfConfig = PerfConfig.defaults();
+    private static volatile XC_LoadPackage.LoadPackageParam sLoadPackageParam;
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
+        sLoadPackageParam = lpparam;
         log("loaded in " + lpparam.processName);
 
         // Trigger 1: Application.onCreate, only in the :hld process.
@@ -101,7 +104,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 Context app = (Context) param.thisObject;
                 String proc = currentProcessName(app);
                 log("Application.onCreate proc=" + proc);
-                if (proc != null && proc.endsWith(HLD_PROCESS_SUFFIX)) {
+                sPerfConfig = PerfConfig.loadOnce(app.getApplicationContext());
+                installPerfModulesIfEnabled(sLoadPackageParam, sPerfConfig);
+                if (ObserverDispatchPolicy.shouldRegisterInProcess(proc, false)) {
                     ensureRegistered(app.getApplicationContext());
                 }
             }
@@ -131,7 +136,9 @@ public class MainHook implements IXposedHookLoadPackage {
         sRegistered = true;
         try {
             ContentResolver cr = appCtx.getContentResolver();
-            Handler h = new Handler(Looper.getMainLooper());
+            Handler h = ObserverDispatchPolicy.useDirectBinderDispatch(sPerfConfig)
+                    ? null
+                    : new Handler(Looper.getMainLooper());
             ScreenshotObserver obs = new ScreenshotObserver(h, appCtx);
             cr.registerContentObserver(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, obs);
@@ -139,7 +146,22 @@ public class MainHook implements IXposedHookLoadPackage {
             // One-time startup catch-up scan on the single background executor:
             // screenshots taken while no WeType process was alive (reboot / kill)
             // would otherwise be missed. Zero periodic scans or timers after this.
-            obs.scheduleStartupCatchUp();
+            if (sPerfConfig.profileScreenshot()) {
+                ScreenshotProbe.setEnabled(true);
+                ScreenshotProbe.startInotifyProbe(appCtx);
+            }
+            if (sPerfConfig.optDeferStartup()) {
+                final ScreenshotObserver finalObs = obs;
+                StartupDeferHook.enqueueOnIdle(new Runnable() {
+                    @Override
+                    public void run() {
+                        finalObs.scheduleStartupCatchUp();
+                    }
+                });
+                StartupDeferHook.scheduleFlushOnMainIdle();
+            } else {
+                obs.scheduleStartupCatchUp();
+            }
         } catch (Throwable t) {
             sRegistered = false;
             log("register failed: " + t);
@@ -154,6 +176,35 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    private static void installPerfModulesIfEnabled(
+            XC_LoadPackage.LoadPackageParam lpparam, PerfConfig cfg) {
+        if (lpparam == null || cfg == null) {
+            return;
+        }
+        try {
+            if (cfg.profileScreenshot()) {
+                ScreenshotProbe.setEnabled(true);
+            }
+            if (cfg.profileStartup()) {
+                StartupProfiler.install(lpparam);
+            }
+            if (cfg.optDeferStartup()) {
+                StartupDeferHook.install(lpparam, cfg);
+            }
+            if (cfg.profileMemory()) {
+                MemoryProfiler.install(lpparam);
+            }
+            if (cfg.optTrimMemory()) {
+                MemoryTrimHook.install(lpparam, cfg);
+            }
+            if (cfg.profileTyping()) {
+                TypingLatencyProbe.install(lpparam);
+            }
+        } catch (Throwable t) {
+            log("perf module install failed: " + t);
+        }
     }
 
     static void log(String msg) {
@@ -201,7 +252,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
         ScreenshotObserver(Handler handler, Context ctx) {
             super(handler);
-            mHandler = handler;
+            mHandler = handler != null ? handler : new Handler(Looper.getMainLooper());
             mCtx = ctx.getApplicationContext();
             mExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
                 @Override
