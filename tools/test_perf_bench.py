@@ -75,6 +75,14 @@ Uptime: 999999 Realtime: 1999999
 """
 
 
+NO_PROCESS_MEMINFO = """
+Applications Memory Usage (in Kilobytes):
+Uptime: 1234567 Realtime: 2345678
+
+No process found for: com.tencent.wetype
+"""
+
+
 class PerfBenchTest(unittest.TestCase):
     def test_parse_meminfo_android10_and_android17(self):
         snap10 = perf_bench.parse_meminfo(ANDROID10_MEMINFO)
@@ -145,6 +153,105 @@ class PerfBenchTest(unittest.TestCase):
         for c in calls:
             joined = " ".join(c)
             self.assertNotIn("com.tencent.wetype/com.tencent.wetype.plugin.hld.WxHldService", joined)
+
+    def test_parse_meminfo_no_process_found_marks_missing_not_zero(self):
+        snap = perf_bench.parse_meminfo(NO_PROCESS_MEMINFO)
+        self.assertFalse(snap.process_found)
+        self.assertEqual(snap.status, "not_running")
+        self.assertIsNone(snap.total_pss_kb)
+        self.assertIsNone(snap.total_rss_kb)
+        self.assertIsNone(snap.java_heap_kb)
+
+        empty_snap = perf_bench.parse_meminfo("")
+        self.assertFalse(empty_snap.process_found)
+        self.assertIsNone(empty_snap.total_pss_kb)
+
+    def test_meminfo_summary_marks_combined_missing_when_b1_not_running(self):
+        b1_missing = perf_bench.parse_meminfo(NO_PROCESS_MEMINFO)
+        b2_ok = perf_bench.parse_meminfo(ANDROID10_MEMINFO)
+        b3_ok = perf_bench.parse_meminfo(ANDROID10_MEMINFO)
+
+        metrics = perf_bench.compute_meminfo_trial_metrics(b1_missing, b2_ok)
+        self.assertIsNone(metrics["b1_main_idle_pss_kb"])
+        self.assertEqual(metrics["b1_status"], "not_running")
+        self.assertIsNone(metrics["combined_kb"])
+        self.assertIsNone(metrics["dual_pss_kb"])
+        self.assertEqual(metrics["hld_shown_pss_kb"], 111194.0)
+
+        summary = perf_bench.summarize_meminfo_trials(
+            [
+                (b1_missing, b2_ok, b3_ok),
+                (b1_missing, b2_ok, b3_ok),
+                (b1_missing, b2_ok, b3_ok),
+            ],
+            min_count=3,
+        )
+        self.assertIsNone(summary["combined_median_kb"])
+        self.assertEqual(summary["combined_samples_kb"], [None, None, None])
+        self.assertEqual(summary["combined_status"], "missing_b1_main_idle")
+        self.assertIsNone(summary["dual_pss_median_kb"])
+        self.assertEqual(summary["b1_main_idle_status"], "not_running")
+        self.assertEqual(summary["hld_shown_pss_median_kb"], 111194.0)
+
+    def test_measure_main_idle_pss_launches_via_monkey_and_dumpsys(self):
+        calls = []
+        sleeps = []
+
+        def fake_run(cmd):
+            calls.append(cmd)
+            if "settings" in cmd and "get" in cmd:
+                return 0, perf_bench.WETYPE_IME_ID + "\n", ""
+            if "dumpsys" in cmd and "meminfo" in cmd:
+                return 0, ANDROID17_MEMINFO, ""
+            return 0, "Events injected: 1\n", ""
+
+        result = perf_bench.measure_main_idle_pss(
+            serial="SER123",
+            trials=3,
+            settle_seconds=10.0,
+            run_cmd=fake_run,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["main_idle_pss_median_kb"], 86000.0)
+        self.assertEqual(result["main_idle_pss_samples_kb"], [86000.0, 86000.0, 86000.0])
+        self.assertEqual(len(result["raw"]), 3)
+        self.assertIn(
+            [
+                "adb", "-s", "SER123", "shell", "monkey",
+                "-p", perf_bench.WETYPE_PKG,
+                "-c", "android.intent.category.LAUNCHER", "1",
+            ],
+            calls,
+        )
+        self.assertIn(
+            ["adb", "-s", "SER123", "shell", "input", "keyevent", "KEYCODE_HOME"],
+            calls,
+        )
+        self.assertIn(
+            ["adb", "-s", "SER123", "shell", "dumpsys", "meminfo", perf_bench.WETYPE_PKG],
+            calls,
+        )
+        self.assertIn(10.0, sleeps)
+
+    def test_measure_main_idle_pss_handles_process_still_missing(self):
+        def fake_run(cmd):
+            if "settings" in cmd and "get" in cmd:
+                return 0, perf_bench.WETYPE_IME_ID + "\n", ""
+            if "dumpsys" in cmd and "meminfo" in cmd:
+                return 0, NO_PROCESS_MEMINFO, ""
+            return 0, "", ""
+
+        result = perf_bench.measure_main_idle_pss(
+            serial="SER123",
+            trials=2,
+            settle_seconds=1.0,
+            run_cmd=fake_run,
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(result["status"], "not_running")
+        self.assertIsNone(result["main_idle_pss_median_kb"])
+        self.assertEqual(result["main_idle_pss_samples_kb"], [None, None])
 
 
 if __name__ == "__main__":

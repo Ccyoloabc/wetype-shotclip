@@ -36,50 +36,88 @@ _TOTAL_PSS_RE = re.compile(r"TOTAL PSS:\s+(\d+)")
 _TOTAL_RSS_RE = re.compile(r"TOTAL RSS:\s+(\d+)")
 _TOTAL_COLON_RE = re.compile(r"^\s*TOTAL:\s+(\d+)", re.MULTILINE)
 _TABLE_TOTAL_RE = re.compile(r"^\s*TOTAL\s+(\d+)(?:\s+\d+\s+\d+\s+\d+\s+(\d+))?", re.MULTILINE)
+_NO_PROCESS_RE = re.compile(r"No process found for:", re.IGNORECASE)
 
 
 @dataclass
 class MemSnapshot:
-    total_pss_kb: int = 0
-    total_rss_kb: int = 0
-    java_heap_kb: int = 0
-    native_heap_kb: int = 0
-    code_kb: int = 0
-    graphics_kb: int = 0
-    stack_kb: int = 0
-    private_other_kb: int = 0
-    sqlite_kb: int = 0
+    total_pss_kb: int | None = 0
+    total_rss_kb: int | None = 0
+    java_heap_kb: int | None = 0
+    native_heap_kb: int | None = 0
+    code_kb: int | None = 0
+    graphics_kb: int | None = 0
+    stack_kb: int | None = 0
+    private_other_kb: int | None = 0
+    sqlite_kb: int | None = 0
+    process_found: bool = True
+    status: str = "ok"
+
+
+def _missing_mem_snapshot() -> MemSnapshot:
+    return MemSnapshot(
+        total_pss_kb=None,
+        total_rss_kb=None,
+        java_heap_kb=None,
+        native_heap_kb=None,
+        code_kb=None,
+        graphics_kb=None,
+        stack_kb=None,
+        private_other_kb=None,
+        sqlite_kb=None,
+        process_found=False,
+        status="not_running",
+    )
 
 
 def parse_meminfo(text: str) -> MemSnapshot:
-    """Parse Android 10 (MIUI 12) and Android 17 (HyperOS 4) dumpsys meminfo text."""
-    if not text:
-        return MemSnapshot()
+    """Parse Android 10 (MIUI 12) and Android 17 (HyperOS 4) dumpsys meminfo text.
+
+    When the target process is not running (e.g. 'No process found for: ...' or
+    no TOTAL meminfo lines), returns a missing snapshot (process_found=False,
+    status='not_running', numeric fields None) instead of recording zeros.
+    """
+    if not text or _NO_PROCESS_RE.search(text):
+        return _missing_mem_snapshot()
+
     values: dict[str, int] = {}
+    any_matched = False
     for field, pat in _SUMMARY_INT_PATTERNS.items():
         m = pat.search(text)
-        values[field] = int(m.group(1)) if m else 0
+        if m:
+            values[field] = int(m.group(1))
+            any_matched = True
+        else:
+            values[field] = 0
 
     m_pss = _TOTAL_PSS_RE.search(text)
     m_rss = _TOTAL_RSS_RE.search(text)
     total_pss = int(m_pss.group(1)) if m_pss else 0
     total_rss = int(m_rss.group(1)) if m_rss else 0
+    has_total = bool(m_pss or m_rss)
 
     if total_pss == 0:
         m_colon = _TOTAL_COLON_RE.search(text)
         if m_colon:
             total_pss = int(m_colon.group(1))
+            has_total = True
 
     m_table = _TABLE_TOTAL_RE.search(text)
     if m_table:
+        has_total = True
         if total_pss == 0:
             total_pss = int(m_table.group(1))
         if total_rss == 0 and m_table.group(2) is not None and "Rss" in text:
             total_rss = int(m_table.group(2))
 
+    if not has_total and not any_matched:
+        return _missing_mem_snapshot()
+
     return MemSnapshot(
         total_pss_kb=total_pss,
         total_rss_kb=total_rss,
+        process_found=True,
+        status="ok",
         **values,
     )
 
@@ -173,11 +211,101 @@ def _cmd_cold_start(args: argparse.Namespace) -> int:
     return 0
 
 
+def _optional_median(samples: list[float | None], min_count: int) -> float | None:
+    valid = [s for s in samples if s is not None]
+    if len(valid) < min_count:
+        return None
+    return compute_median(valid, min_count)
+
+
+def compute_meminfo_trial_metrics(b1: MemSnapshot, b2: MemSnapshot) -> dict:
+    """Compute per-trial memory metrics without coercing missing processes to 0."""
+    b1_ok = b1.process_found and b1.total_pss_kb is not None
+    b2_ok = b2.process_found and b2.total_pss_kb is not None
+
+    b1_pss = float(b1.total_pss_kb) if b1_ok else None
+    hld_pss = float(b2.total_pss_kb) if b2_ok else None
+
+    if b1_ok and b2_ok:
+        combined: float | None = float(b1.total_pss_kb + (b2.total_rss_kb or 0))
+        dual_pss: float | None = float(b1.total_pss_kb + b2.total_pss_kb)
+    else:
+        combined = None
+        dual_pss = None
+
+    return {
+        "b1_main_idle_pss_kb": b1_pss,
+        "b1_status": b1.status,
+        "combined_kb": combined,
+        "dual_pss_kb": dual_pss,
+        "hld_shown_pss_kb": hld_pss,
+    }
+
+
+def summarize_meminfo_trials(
+    trials_snaps: list[tuple[MemSnapshot, MemSnapshot, MemSnapshot]],
+    min_count: int,
+) -> dict:
+    """Summarize meminfo trials; keeps missing B1 / combined as None rather than 0."""
+    b1_samples: list[float | None] = []
+    combined_samples: list[float | None] = []
+    dual_pss_samples: list[float | None] = []
+    hld_shown_samples: list[float | None] = []
+    raw_trials: list[dict] = []
+
+    for idx, (b1, b2, b3) in enumerate(trials_snaps, start=1):
+        m = compute_meminfo_trial_metrics(b1, b2)
+        b1_samples.append(m["b1_main_idle_pss_kb"])
+        combined_samples.append(m["combined_kb"])
+        dual_pss_samples.append(m["dual_pss_kb"])
+        hld_shown_samples.append(m["hld_shown_pss_kb"])
+        raw_trials.append(
+            {
+                "trial": idx,
+                "b1_main_idle": asdict(b1),
+                "b2_hld_shown": asdict(b2),
+                "b3_hld_hidden": asdict(b3),
+            }
+        )
+
+    b1_valid_count = sum(1 for v in b1_samples if v is not None)
+    if b1_valid_count == len(b1_samples) and b1_valid_count > 0:
+        b1_status = "ok"
+    elif b1_valid_count == 0:
+        b1_status = "not_running"
+    else:
+        b1_status = "partial"
+
+    combined_median = _optional_median(combined_samples, min_count)
+    dual_pss_median = _optional_median(dual_pss_samples, min_count)
+    hld_shown_median = _optional_median(hld_shown_samples, min_count)
+    b1_median = _optional_median(b1_samples, min_count)
+
+    if combined_median is not None:
+        combined_status = "ok"
+    elif b1_valid_count < min_count:
+        combined_status = "missing_b1_main_idle"
+    else:
+        combined_status = "missing"
+
+    return {
+        "b1_main_idle_status": b1_status,
+        "b1_main_idle_pss_median_kb": b1_median,
+        "b1_main_idle_pss_samples_kb": b1_samples,
+        "combined_status": combined_status,
+        "combined_median_kb": combined_median,
+        "combined_samples_kb": combined_samples,
+        "dual_pss_median_kb": dual_pss_median,
+        "dual_pss_samples_kb": dual_pss_samples,
+        "hld_shown_pss_median_kb": hld_shown_median,
+        "hld_shown_pss_samples_kb": hld_shown_samples,
+        "raw": raw_trials,
+    }
+
+
 def _cmd_meminfo(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
-    combined_list: list[float] = []
-    dual_pss_list: list[float] = []
-    raw_trials: list[dict] = []
+    trials_snaps: list[tuple[MemSnapshot, MemSnapshot, MemSnapshot]] = []
     for i in range(args.trials):
         _adb_shell(args.serial, "am", "force-stop", WETYPE_PKG)
         if not ensure_wetype_default_ime(args.serial):
@@ -192,25 +320,92 @@ def _cmd_meminfo(args: argparse.Namespace) -> int:
         input(f"[trial {i + 1}/{args.trials}] Hide keyboard, wait 10s, then press Enter for B3 (:hld hidden)...")
         _, b3_txt, _ = _adb_shell(args.serial, "dumpsys", "meminfo", WETYPE_HLD_PROC)
         b3 = parse_meminfo(b3_txt)
-        combined = float(b1.total_pss_kb + b2.total_rss_kb)
-        dual_pss = float(b1.total_pss_kb + b2.total_pss_kb)
-        combined_list.append(combined)
-        dual_pss_list.append(dual_pss)
-        raw_trials.append({"trial": i + 1, "b1_main_idle": asdict(b1), "b2_hld_shown": asdict(b2), "b3_hld_hidden": asdict(b3)})
-    p = _write_result(
-        out_dir,
-        "meminfo",
-        {
-            "serial": args.serial,
-            "trials": args.trials,
-            "combined_median_kb": compute_median(combined_list, args.trials),
-            "dual_pss_median_kb": compute_median(dual_pss_list, args.trials),
-            "combined_samples_kb": combined_list,
-            "dual_pss_samples_kb": dual_pss_list,
-            "raw": raw_trials,
-        },
-    )
-    print(f"meminfo combined_median={compute_median(combined_list, args.trials):.0f}KB -> {p}")
+        trials_snaps.append((b1, b2, b3))
+
+    summary = summarize_meminfo_trials(trials_snaps, args.trials)
+    payload = {"serial": args.serial, "trials": args.trials, **summary}
+    p = _write_result(out_dir, "meminfo", payload)
+    if summary["combined_median_kb"] is None:
+        print(
+            f"meminfo combined_median=MISSING ({summary['combined_status']}), "
+            f"hld_shown_pss_median={summary['hld_shown_pss_median_kb']}KB -> {p}"
+        )
+    else:
+        print(f"meminfo combined_median={summary['combined_median_kb']:.0f}KB -> {p}")
+    return 0
+
+
+def measure_main_idle_pss(
+    serial: str,
+    trials: int = 3,
+    settle_seconds: float = 10.0,
+    keep_foreground: bool = False,
+    run_cmd: Callable[[list[str]], tuple[int, str, str]] = _default_run_cmd,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict:
+    """Launch WeType main app via monkey, settle to idle, and measure main process PSS."""
+    samples: list[float | None] = []
+    raw_trials: list[dict] = []
+
+    for i in range(trials):
+        run_cmd(["adb", "-s", serial, "shell", "am", "force-stop", WETYPE_PKG])
+        if not ensure_wetype_default_ime(serial, run_cmd=run_cmd):
+            raise RuntimeError(f"[trial {i + 1}] failed to restore default IME")
+        run_cmd(
+            [
+                "adb", "-s", serial, "shell", "monkey",
+                "-p", WETYPE_PKG,
+                "-c", "android.intent.category.LAUNCHER", "1",
+            ]
+        )
+        sleep_fn(2.0)
+        if not keep_foreground:
+            run_cmd(["adb", "-s", serial, "shell", "input", "keyevent", "KEYCODE_HOME"])
+        sleep_fn(settle_seconds)
+        _, txt, _ = run_cmd(["adb", "-s", serial, "shell", "dumpsys", "meminfo", WETYPE_PKG])
+        snap = parse_meminfo(txt)
+        pss = float(snap.total_pss_kb) if (snap.process_found and snap.total_pss_kb is not None) else None
+        samples.append(pss)
+        raw_trials.append({"trial": i + 1, "main_idle": asdict(snap)})
+
+    valid_count = sum(1 for v in samples if v is not None)
+    if valid_count == trials and valid_count > 0:
+        status = "ok"
+    elif valid_count == 0:
+        status = "not_running"
+    else:
+        status = "partial"
+
+    return {
+        "serial": serial,
+        "trials": trials,
+        "settle_seconds": settle_seconds,
+        "keep_foreground": keep_foreground,
+        "status": status,
+        "main_idle_pss_median_kb": _optional_median(samples, trials),
+        "main_idle_pss_samples_kb": samples,
+        "raw": raw_trials,
+    }
+
+
+def _cmd_main_idle(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    try:
+        payload = measure_main_idle_pss(
+            serial=args.serial,
+            trials=args.trials,
+            settle_seconds=args.settle_seconds,
+            keep_foreground=args.keep_foreground,
+        )
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    p = _write_result(out_dir, "main-idle", payload)
+    med = payload["main_idle_pss_median_kb"]
+    if med is None:
+        print(f"main-idle pss_median=MISSING ({payload['status']}) -> {p}")
+    else:
+        print(f"main-idle pss_median={med:.0f}KB -> {p}")
     return 0
 
 
@@ -264,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, fn, default_trials in (
         ("cold-start", _cmd_cold_start, 3),
         ("meminfo", _cmd_meminfo, 3),
+        ("main-idle", _cmd_main_idle, 3),
         ("screenshot", _cmd_screenshot, 3),
         ("typing", _cmd_typing, 10),
     ):
@@ -271,6 +467,9 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--serial", required=True)
         sp.add_argument("--trials", type=int, default=default_trials)
         sp.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
+        if name == "main-idle":
+            sp.add_argument("--settle-seconds", type=float, default=10.0)
+            sp.add_argument("--keep-foreground", action="store_true")
         sp.set_defaults(func=fn)
     args = parser.parse_args(argv)
     return int(args.func(args))
